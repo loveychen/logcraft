@@ -13,93 +13,42 @@ import functools
 import inspect
 import os
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from threading import RLock
+from time import perf_counter_ns
 from typing import Any
 
+from logcraft._call import CallSpec, emit_safely, safe_fields, validate_level
+from logcraft._loguru_backend import LoguruBackend, get_loguru_backend
 from logcraft._protocol import LoggerProtocol
 from logcraft._stdlib_backend import StdlibBackend, get_stdlib_backend
 
-# Optional loguru support
-try:
-    from logcraft._loguru_backend import LoguruBackend, get_loguru_backend
-
-    HAS_LOGURU = True
-except ImportError:
-    LoguruBackend = None
-    get_loguru_backend = None
-    HAS_LOGURU = False
-
 DEFAULT_LOGGER_NAME = "logcraft"
-DEFAULT_LOG_DIR = os.getenv("LOGCRAFT_LOG_DIR", "logs")
+DEFAULT_LOG_DIR = "logs"
 
-# Global backend instance
 _backend: StdlibBackend | LoguruBackend | None = None
-_initialized = False
+_initialized = False  # Retained for compatibility with existing internal tests.
+_config_lock = RLock()
 
 
 def _get_current_backend() -> StdlibBackend | LoguruBackend:
-    """Get the current backend, initializing if needed.
-
-    Returns:
-        The current logging backend.
-    """
-    global _backend, _initialized
-    if _backend is None:
-        # Default to stdlib backend
-        _backend = get_stdlib_backend()
-    return _backend
+    global _backend
+    with _config_lock:
+        if _backend is None:
+            _backend = get_stdlib_backend()
+        return _backend
 
 
-def _set_backend(backend_type: str = "stdlib") -> None:
-    """Set the logging backend (internal function).
-
-    Args:
-        backend_type: Backend type - "stdlib" or "loguru".
-
-    Raises:
-        ImportError: If loguru backend is requested but not installed.
-        ValueError: If unknown backend type is specified.
-    """
-    global _backend, _initialized
-
-    if backend_type == "stdlib":
-        _backend = get_stdlib_backend()
-    elif backend_type == "loguru":
-        if not HAS_LOGURU:
-            raise ImportError(
-                "loguru backend requires loguru to be installed. Install it with: pip install loguru",
-            )
-        _backend = get_loguru_backend()
-    else:
-        raise ValueError(f"Unknown backend type: {backend_type}. Use 'stdlib' or 'loguru'.")
-
-    _initialized = False
-
-
-def _capture_params(fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Capture function parameters as a dictionary.
-
-    Args:
-        fn: The function to capture parameters from.
-        args: Positional arguments passed to the function.
-        kwargs: Keyword arguments passed to the function.
-
-    Returns:
-        Dictionary mapping parameter names to their values.
-        Excludes 'self' and 'cls' parameters.
-    """
+def _resolve_logger(fn: Any, receiver: Any = None) -> LoggerProtocol | None:
     try:
-        sig = inspect.signature(fn)
-        bound = sig.bind_partial(*args, **kwargs)
-        bound.apply_defaults()
-        params = dict(bound.arguments)
-        first = next(iter(sig.parameters), None)
-        if first in {"self", "cls"}:
-            params.pop(first, None)
-        return params
+        if receiver is not None:
+            existing = getattr(receiver, "_log", None)
+            if existing is not None:
+                return existing
+        return get_logger(fn.__module__)
     except Exception:
-        return {}
+        return None
 
 
 def log_calls(
@@ -109,183 +58,81 @@ def log_calls(
     message: str | None = None,
     level: str = "info",
     filter: Callable[..., bool] | None = None,
+    include_args: bool = True,
+    redact_fields: Iterable[str] = (),
+    include_error: bool = True,
+    include_duration: bool = False,
 ) -> Any:
-    """Decorator for automatic function/method logging.
+    """Log completed calls without changing their business outcome.
 
-    This decorator wraps a function to automatically log its execution,
-    including parameters and optionally the result.
-
-    Args:
-        method: The function to decorate (when used without parentheses).
-        include_result: Whether to include the return value in the log.
-        message: Custom event name prefix. Defaults to function's qualified name.
-        level: Log level (debug, info, warning, error).
-        filter: Optional callable for conditional logging. Only passes parameters that
-                the filter accepts. Special parameter `func_name` is available if filter
-                has it. Returns True to log, False to skip.
-
-    Returns:
-        The decorated function with logging enabled.
-
-    Example:
-        @log_calls
-        def my_function(x, y):
-            return x + y
-
-        # Filter only accepts x - other params ignored
-        @log_calls(filter=lambda x: x > 0)
-        def conditional_log(x, y):
-            return x + y
-
-        # Filter accepts specific params
-        @log_calls(filter=lambda user_id: user_id.startswith("admin_"))
-        def admin_action(user_id: str, action: str):
-            pass
-
-        # Filter accepts func_name for name-based filtering
-        @log_calls(filter=lambda func_name: "important" in func_name)
-        def important_operation(data: dict):
-            pass
+    A filter decides whether to emit events, never whether to execute a call.
+    A filter failure defaults to logging; logger failures are non-intrusive.
+    Redaction covers only named, top-level captured arguments.
     """
+    level = validate_level(level)
+    redacted = (redact_fields,) if isinstance(redact_fields, str) else tuple(redact_fields)
 
     def decorator(fn: Any) -> Any:
+        # Support direct decoration of descriptors as well as log_class.
+        if isinstance(fn, (staticmethod, classmethod)):
+            return type(fn)(decorator(fn.__func__))
+        if getattr(fn, "_log_calls", False):
+            return fn
         event_base = message if message is not None else fn.__qualname__
+        spec = CallSpec(fn, filter, redacted)
 
-        # Analyze filter signature to determine what parameters it accepts
-        filter_params: set[str] = set()
-        filter_has_var_keyword = False  # **kwargs
-        filter_has_var_positional = False  # *args
-
-        if filter is not None:
+        def prepare(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any], int | None]:
             try:
-                filter_sig = inspect.signature(filter)
-                for param_name, param in filter_sig.parameters.items():
-                    if param.kind == inspect.Parameter.VAR_KEYWORD:
-                        filter_has_var_keyword = True
-                    elif param.kind == inspect.Parameter.VAR_POSITIONAL:
-                        filter_has_var_positional = True
-                    else:
-                        filter_params.add(param_name)
+                bound = spec.bind(args, kwargs) if filter is not None or include_args or spec.receiver else None
+                if not spec.should_log(bound, event_base, args, kwargs):
+                    return None, {}, None
+                receiver = bound.arguments.get(spec.receiver) if bound is not None and spec.receiver else None
+                logger = _resolve_logger(fn, receiver)
+                fields = spec.capture(bound, args, kwargs) if include_args and logger is not None else {}
+                return logger, fields, perf_counter_ns() if include_duration and logger is not None else None
             except Exception:
-                filter_params = set()
-                filter_has_var_keyword = True  # Fallback: pass everything
+                return None, {}, None
+
+        def finish(
+            logger: Any,
+            fields: dict[str, Any],
+            started: int | None,
+            *,
+            result: Any = None,
+            error: Exception | None = None,
+        ) -> None:
+            if logger is None:
+                return
+            if started is not None:
+                fields["duration_ms"] = (perf_counter_ns() - started) / 1_000_000
+            if error is not None:
+                fields["error" if include_error else "error_type"] = error if include_error else type(error).__name__
+                emit_safely(logger, "error", f"{event_base}.error", fields)
+            else:
+                if include_result:
+                    fields["result"] = result
+                emit_safely(logger, level, f"{event_base}.done", fields)
 
         @functools.wraps(fn)
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            if filter is not None:
-                try:
-                    sig = inspect.signature(fn)
-                    bound = sig.bind(*args, **kwargs)
-                    all_params = dict(bound.arguments)
-
-                    # Build filter arguments
-                    filter_args: list[Any] = []
-                    filter_kwargs: dict[str, Any] = {}
-
-                    if filter_has_var_keyword:
-                        # Pass everything as kwargs
-                        filter_kwargs = {**all_params, "func_name": event_base}
-                    elif filter_has_var_positional:
-                        # Pass positional args, plus any matching named params
-                        filter_args = list(bound.args)
-                        for param_name in filter_params:
-                            if param_name == "func_name":
-                                filter_kwargs["func_name"] = event_base
-                            elif param_name in all_params:
-                                filter_kwargs[param_name] = all_params[param_name]
-                    else:
-                        # Only pass parameters that filter explicitly accepts
-                        for param_name in filter_params:
-                            if param_name == "func_name":
-                                filter_kwargs["func_name"] = event_base
-                            elif param_name in all_params:
-                                filter_kwargs[param_name] = all_params[param_name]
-
-                    should_log = filter(*filter_args, **filter_kwargs)
-                    if not should_log:
-                        return await fn(*args, **kwargs)
-                except Exception:
-                    pass
-
-            carrier = args[0] if args else None
-            fallback = get_logger(fn.__module__)
-            current_log = getattr(carrier, "_log", None)
-            if current_log is None and carrier is not None:
-                try:
-                    carrier._log = fallback
-                    current_log = carrier._log
-                except AttributeError:
-                    current_log = None
-            _log: LoggerProtocol = current_log or fallback
-            params = _capture_params(fn, args, kwargs)
+            logger, fields, started = prepare(args, kwargs)
             try:
                 result = await fn(*args, **kwargs)
             except Exception as exc:
-                _log.error(f"{event_base}.error", **params, error=exc)
+                finish(logger, fields, started, error=exc)
                 raise
-            if include_result:
-                getattr(_log, level)(f"{event_base}.done", **params, result=result)
-            else:
-                getattr(_log, level)(f"{event_base}.done", **params)
+            finish(logger, fields, started, result=result)
             return result
 
         @functools.wraps(fn)
         def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            if filter is not None:
-                try:
-                    sig = inspect.signature(fn)
-                    bound = sig.bind(*args, **kwargs)
-                    all_params = dict(bound.arguments)
-
-                    # Build filter arguments
-                    filter_args: list[Any] = []
-                    filter_kwargs: dict[str, Any] = {}
-
-                    if filter_has_var_keyword:
-                        # Pass everything as kwargs
-                        filter_kwargs = {**all_params, "func_name": event_base}
-                    elif filter_has_var_positional:
-                        # Pass positional args, plus any matching named params
-                        filter_args = list(bound.args)
-                        for param_name in filter_params:
-                            if param_name == "func_name":
-                                filter_kwargs["func_name"] = event_base
-                            elif param_name in all_params:
-                                filter_kwargs[param_name] = all_params[param_name]
-                    else:
-                        # Only pass parameters that filter explicitly accepts
-                        for param_name in filter_params:
-                            if param_name == "func_name":
-                                filter_kwargs["func_name"] = event_base
-                            elif param_name in all_params:
-                                filter_kwargs[param_name] = all_params[param_name]
-
-                    should_log = filter(*filter_args, **filter_kwargs)
-                    if not should_log:
-                        return fn(*args, **kwargs)
-                except Exception:
-                    pass
-
-            carrier = args[0] if args else None
-            fallback = get_logger(fn.__module__)
-            current_log = getattr(carrier, "_log", None)
-            if current_log is None and carrier is not None:
-                try:
-                    carrier._log = fallback
-                    current_log = carrier._log
-                except AttributeError:
-                    current_log = None
-            _log: LoggerProtocol = current_log or fallback
-            params = _capture_params(fn, args, kwargs)
+            logger, fields, started = prepare(args, kwargs)
             try:
                 result = fn(*args, **kwargs)
             except Exception as exc:
-                _log.error(f"{event_base}.error", **params, error=exc)
+                finish(logger, fields, started, error=exc)
                 raise
-            if include_result:
-                getattr(_log, level)(f"{event_base}.done", **params, result=result)
-            else:
-                getattr(_log, level)(f"{event_base}.done", **params)
+            finish(logger, fields, started, result=result)
             return result
 
         wrapper = async_wrapper if inspect.iscoroutinefunction(fn) else sync_wrapper
@@ -309,9 +156,17 @@ class LogContext:
         _level: Log level to use on successful completion.
     """
 
-    __slots__ = ("_event", "_log", "_fields", "_extra", "_level")
+    __slots__ = ("_event", "_log", "_fields", "_extra", "_level", "_include_error")
 
-    def __init__(self, event: str, *, logger_instance: LoggerProtocol, level: str = "info", **fields: Any) -> None:
+    def __init__(
+        self,
+        event: str,
+        *,
+        logger_instance: LoggerProtocol | None,
+        level: str = "info",
+        include_error: bool = True,
+        **fields: Any,
+    ) -> None:
         """Initialize the LogContext.
 
         Args:
@@ -324,7 +179,8 @@ class LogContext:
         self._log = logger_instance
         self._fields = fields
         self._extra: dict[str, Any] = {}
-        self._level = level
+        self._level = validate_level(level)
+        self._include_error = include_error
 
     def bind(self, **extra: Any) -> LogContext:
         """Bind additional fields to the context.
@@ -344,11 +200,14 @@ class LogContext:
         Args:
             exc_val: Exception if one occurred, None otherwise.
         """
-        all_fields = {**self._fields, **self._extra}
+        all_fields = safe_fields({**self._fields, **self._extra})
         if exc_val is not None:
-            self._log.error(f"{self._event}.error", **all_fields, error=exc_val)
+            all_fields["error" if self._include_error else "error_type"] = (
+                exc_val if self._include_error else type(exc_val).__name__
+            )
+            emit_safely(self._log, "error", f"{self._event}.error", all_fields)
         else:
-            getattr(self._log, self._level)(f"{self._event}.done", **all_fields)
+            emit_safely(self._log, self._level, f"{self._event}.done", all_fields)
 
     def __enter__(self) -> LogContext:
         """Enter the synchronous context."""
@@ -379,7 +238,9 @@ class LogContext:
         self._emit(exc_val)
 
 
-def log_context(event: str, *, logger: LoggerProtocol | None = None, level: str = "info", **fields: Any) -> LogContext:
+def log_context(
+    event: str, *, logger: LoggerProtocol | None = None, level: str = "info", include_error: bool = True, **fields: Any
+) -> LogContext:
     """Create a logging context manager.
 
     This is a convenience function for creating LogContext instances.
@@ -398,8 +259,11 @@ def log_context(event: str, *, logger: LoggerProtocol | None = None, level: str 
             # ... do work ...
             pass  # Logs "processing_data.done" on exit
     """
-    lg = logger or get_logger(DEFAULT_LOGGER_NAME)
-    return LogContext(event, logger_instance=lg, level=level, **fields)
+    try:
+        lg = logger if logger is not None else get_logger(DEFAULT_LOGGER_NAME)
+    except Exception:
+        lg = None
+    return LogContext(event, logger_instance=lg, level=level, include_error=include_error, **fields)
 
 
 def no_log(fn: Any) -> Any:
@@ -438,6 +302,10 @@ def log_class(
     include_result: bool = False,
     level: str = "info",
     filter: Callable[..., bool] | None = None,
+    include_args: bool = True,
+    redact_fields: Iterable[str] = (),
+    include_error: bool = True,
+    include_duration: bool = False,
 ) -> Any:
     """Decorator for automatic class method logging.
 
@@ -447,12 +315,16 @@ def log_class(
     Args:
         cls: The class to decorate (when used without parentheses).
         default: If True, log all methods except those in exclude.
-                 If False, only log methods in include.
+                 If False, only log methods in include. Explicit excludes win.
         include: List of method names to always log.
         exclude: List of method names to never log.
         skip_private: Whether to skip methods starting with underscore.
         include_result: Whether to include return values in logs.
         level: Log level (debug, info, warning, error).
+        include_args: Capture named input arguments (default True).
+        redact_fields: Top-level argument names to mask.
+        include_error: Include original exception text/object (default True).
+        include_duration: Include duration_ms (default False).
         filter: Optional callable for conditional logging. Receives function arguments
                 and optionally `func_name` as keyword argument if the callable accepts it.
                 Returns True to log, False to skip. Applied to all methods.
@@ -487,9 +359,13 @@ def log_class(
                 return value * 2  # Only logs for methods with "process" in name
     """
 
+    level = validate_level(level)
+    include_names, exclude_names = set(include or ()), set(exclude or ())
+    redacted = (redact_fields,) if isinstance(redact_fields, str) else tuple(redact_fields)
+
     def decorator(klass: Any) -> Any:
         own_init = klass.__dict__.get("__init__")
-        if own_init is not None:
+        if own_init is not None and not getattr(own_init, "_logcraft_init", False):
 
             @functools.wraps(own_init)
             def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
@@ -497,25 +373,37 @@ def log_class(
                 try:
                     if not getattr(self, "_log", None):
                         self._log = get_logger(klass.__module__)
-                except AttributeError:
+                except Exception:
                     pass
 
+            _patched_init._logcraft_init = True
             klass.__init__ = _patched_init
 
         for name, obj in list(klass.__dict__.items()):
-            if not isinstance(obj, types.FunctionType):
+            fn = obj.__func__ if isinstance(obj, (staticmethod, classmethod)) else obj
+            if not isinstance(fn, types.FunctionType):
                 continue
             if name.startswith("__") and name.endswith("__"):
                 continue
-            if skip_private and name.startswith("_"):
+            if name in exclude_names or (skip_private and name.startswith("_") and name not in include_names):
                 continue
-            if getattr(obj, "_no_log", False):
+            if getattr(obj, "_no_log", False) or getattr(fn, "_no_log", False) or getattr(fn, "_log_calls", False):
                 continue
-            if getattr(obj, "_log_calls", False):
-                continue
-            should_wrap = name not in (exclude or []) if default else name in (include or [])
-            if should_wrap:
-                setattr(klass, name, log_calls(obj, include_result=include_result, level=level, filter=filter))
+            if default or name in include_names:
+                setattr(
+                    klass,
+                    name,
+                    log_calls(
+                        obj,
+                        include_result=include_result,
+                        level=level,
+                        filter=filter,
+                        include_args=include_args,
+                        redact_fields=redacted,
+                        include_error=include_error,
+                        include_duration=include_duration,
+                    ),
+                )
         return klass
 
     if cls is not None:
@@ -532,8 +420,8 @@ def setup_logging(
 ) -> LoggerProtocol:
     """Set up logging with console and optional file output.
 
-    This function initializes the logging system with a custom format.
-    It should be called once at application startup.
+    Explicitly configure logcraft-owned handlers. Existing application handlers
+    are preserved by default; repeated setup replaces only logcraft-owned handlers.
 
     Args:
         name: Logger name. Defaults to "logcraft".
@@ -561,42 +449,20 @@ def setup_logging(
         )
     """
     global _initialized, _backend
-
-    # Set backend if different from current
-    if backend == "loguru" and not isinstance(_backend, LoguruBackend if HAS_LOGURU else type(None)):
-        _set_backend("loguru")
-    elif backend == "stdlib" and not isinstance(_backend, StdlibBackend):
-        _set_backend("stdlib")
-
+    if backend not in {"stdlib", "loguru"}:
+        raise ValueError(f"Unknown backend: {backend!r}. Use 'stdlib' or 'loguru'.")
     raw_level = (level or os.getenv("LOG_LEVEL") or "INFO").upper()
-    effective_dir = str(log_dir or DEFAULT_LOG_DIR)
-
-    backend_instance = _get_current_backend()
-    if not _initialized:
-        backend_instance.setup(level=raw_level, log_dir=effective_dir, **options)
+    effective_dir = str(log_dir if log_dir is not None else os.getenv("LOGCRAFT_LOG_DIR", DEFAULT_LOG_DIR))
+    with _config_lock:
+        target = get_stdlib_backend() if backend == "stdlib" else get_loguru_backend()
+        target.setup(level=raw_level, log_dir=effective_dir, **options)
+        if _backend is not None and _backend is not target:
+            _backend.close()
+        _backend = target
         _initialized = True
-
-    return get_logger(name)
+        return target.get_logger(name)
 
 
 def get_logger(name: str = DEFAULT_LOGGER_NAME) -> LoggerProtocol:
-    """Get or create a Logger instance for the specified name.
-
-    This function returns a Logger instance from the current backend.
-    If logging has not been initialized, it will be initialized with defaults.
-
-    Args:
-        name: Logger name/module. Defaults to "logcraft".
-
-    Returns:
-        A Logger instance for the specified name.
-
-    Example:
-        log = get_logger("myapp.database")
-        log.info("connection_established", host="localhost", port=5432)
-    """
-    global _initialized
-    if not _initialized:
-        setup_logging()
-    backend_instance = _get_current_backend()
-    return backend_instance.get_logger(name)
+    """Retrieve a logger without implicitly altering the application's logging."""
+    return _get_current_backend().get_logger(name)

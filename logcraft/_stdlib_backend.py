@@ -1,7 +1,4 @@
-"""Standard library logging backend implementation.
-
-This module provides a logging backend using Python's standard logging module.
-"""
+"""Standard-library backend with owned handlers and structured LogRecords."""
 
 from __future__ import annotations
 
@@ -13,164 +10,121 @@ from typing import Any
 from logcraft._protocol import LoggerBackend, LoggerProtocol
 
 
+def _safe_repr(value: Any) -> str:
+    try:
+        return repr(value)
+    except Exception:
+        return f"<unprintable {type(value).__name__}>"
+
+
 class StdlibLogger(LoggerProtocol):
-    """Logger implementation using standard library logging.
-
-    This class wraps Python's standard logging.Logger to conform
-    to the LoggerProtocol.
-    """
-
     __slots__ = ("_inner", "_bound_ctx")
 
     def __init__(self, inner: logging.Logger, bound_ctx: dict[str, Any] | None = None) -> None:
-        """Initialize the StdlibLogger.
-
-        Args:
-            inner: The standard library Logger instance.
-            bound_ctx: Context bound to this logger instance.
-        """
         self._inner = inner
-        self._bound_ctx = bound_ctx or {}
+        self._bound_ctx = dict(bound_ctx or {})
 
-    def _format_message(self, event_name: str, **fields: Any) -> str:
-        """Format a log message with structured fields.
-
-        Args:
-            event_name: Name of the event.
-            **fields: Additional fields.
-
-        Returns:
-            Formatted message string.
-        """
+    def _emit(self, level: int, event_name: str, fields: dict[str, Any], *, exc_info: bool = False) -> None:
+        if not self._inner.isEnabledFor(level):
+            return
         all_fields = {**self._bound_ctx, **fields}
-        if all_fields:
-            fields_str = " ".join(f"{k}={repr(v)}" for k, v in sorted(all_fields.items()))
-            return f"{event_name} | {fields_str}"
-        return event_name
+        rendered = " ".join(f"{key}={_safe_repr(value)}" for key, value in sorted(all_fields.items()))
+        message = f"{event_name} | {rendered}" if rendered else event_name
+        self._inner.log(
+            level,
+            message,
+            exc_info=exc_info,
+            stacklevel=3,
+            extra={"logcraft_event": event_name, "logcraft_fields": all_fields},
+        )
 
     def debug(self, event_name: str, **fields: Any) -> None:
-        """Log a debug message."""
-        self._inner.debug(self._format_message(event_name, **fields))
+        self._emit(logging.DEBUG, event_name, fields)
 
     def info(self, event_name: str, **fields: Any) -> None:
-        """Log an info message."""
-        self._inner.info(self._format_message(event_name, **fields))
+        self._emit(logging.INFO, event_name, fields)
 
     def warning(self, event_name: str, **fields: Any) -> None:
-        """Log a warning message."""
-        self._inner.warning(self._format_message(event_name, **fields))
+        self._emit(logging.WARNING, event_name, fields)
 
     def error(self, event_name: str, **fields: Any) -> None:
-        """Log an error message."""
-        self._inner.error(self._format_message(event_name, **fields))
+        self._emit(logging.ERROR, event_name, fields)
 
     def exception(self, event_name: str, **fields: Any) -> None:
-        """Log an exception with traceback."""
-        self._inner.exception(self._format_message(event_name, **fields))
+        self._emit(logging.ERROR, event_name, fields, exc_info=True)
 
     def bind(self, **ctx: Any) -> StdlibLogger:
-        """Bind additional context to the logger.
+        return StdlibLogger(self._inner, {**self._bound_ctx, **ctx})
 
-        Args:
-            **ctx: Key-value pairs to bind.
+    def context(self, event: str, **fields: Any) -> Any:
+        from logcraft._core import log_context
 
-        Returns:
-            A new StdlibLogger with the combined context.
-        """
-        new_ctx = {**self._bound_ctx, **ctx}
-        return StdlibLogger(self._inner, new_ctx)
+        return log_context(event, logger=self, **fields)
 
 
 class StdlibBackend(LoggerBackend):
-    """Logging backend using Python's standard library.
-
-    This backend provides logging using the built-in logging module,
-    making logcraft independent of any third-party logging framework.
-    """
-
     def __init__(self) -> None:
-        """Initialize the StdlibBackend."""
-        self._initialized = False
+        self._handlers: list[logging.Handler] = []
+        self._prior_level: int | None = None
+        self._owned_level: int | None = None
 
     def get_logger(self, name: str) -> StdlibLogger:
-        """Get or create a logger for the specified name.
+        return StdlibLogger(logging.getLogger(name))
 
-        Args:
-            name: Logger name/module.
+    def close(self) -> None:
+        root = logging.getLogger()
+        for handler in self._handlers:
+            root.removeHandler(handler)
+            handler.close()
+        self._handlers = []
+        if self._prior_level is not None and root.level == self._owned_level:
+            root.setLevel(self._prior_level)
+        self._prior_level = self._owned_level = None
 
-        Returns:
-            A StdlibLogger instance.
-        """
-        logger = logging.getLogger(name)
-        return StdlibLogger(logger)
-
-    def setup(
-        self,
-        level: str = "INFO",
-        log_dir: str | None = None,
-        **options: Any,
-    ) -> StdlibLogger:
-        """Initialize the standard library logging backend.
-
-        Args:
-            level: Log level (DEBUG, INFO, WARNING, ERROR).
-            log_dir: Directory for log files.
-            **options: Additional options:
-                - format: Custom log format string
-                - datefmt: Date format string
-                - enable_console: Whether to enable console output (default: True)
-                - enable_file: Whether to enable file output (default: True)
-
-        Returns:
-            The root logger instance.
-        """
-        if self._initialized:
-            return self.get_logger("logcraft")
-
-        root_logger = logging.getLogger()
-        root_logger.setLevel(getattr(logging, level.upper()))
-
-        # Clear existing handlers
-        root_logger.handlers.clear()
-
-        # Setup format
+    def setup(self, level: str = "INFO", log_dir: str | None = None, **options: Any) -> StdlibLogger:
+        numeric = logging.getLevelName(level.upper())
+        if not isinstance(numeric, int):
+            raise ValueError(f"Unsupported logging level: {level!r}")
+        root = logging.getLogger()
         fmt = options.get(
             "format", "%(asctime)s || %(levelname)s || %(process)d || %(thread)d || %(name)s:%(lineno)d || %(message)s"
         )
-        datefmt = options.get("datefmt", "%Y-%m-%d %H:%M:%S")
-        formatter = logging.Formatter(fmt, datefmt=datefmt)
+        formatter = logging.Formatter(fmt, datefmt=options.get("datefmt", "%Y-%m-%d %H:%M:%S"))
+        new: list[logging.Handler] = []
+        try:
+            if options.get("enable_console", True):
+                new.append(logging.StreamHandler(sys.stdout))
+            if options.get("enable_file", True) and log_dir:
+                path = Path(log_dir)
+                path.mkdir(parents=True, exist_ok=True)
+                new.append(logging.FileHandler(path / "logcraft.log", encoding="utf-8"))
+            for handler in new:
+                handler.setFormatter(formatter)
+                handler.setLevel(numeric)
+        except Exception:
+            for handler in new:
+                handler.close()
+            raise
 
-        # Console handler
-        if options.get("enable_console", True):
-            console_handler = logging.StreamHandler(sys.stdout)
-            console_handler.setFormatter(formatter)
-            root_logger.addHandler(console_handler)
-
-        # File handler
-        if options.get("enable_file", True) and log_dir:
-            log_path = Path(log_dir)
-            log_path.mkdir(parents=True, exist_ok=True)
-            file_handler = logging.FileHandler(
-                log_path / "logcraft.log",
-                encoding="utf-8",
-            )
-            file_handler.setFormatter(formatter)
-            root_logger.addHandler(file_handler)
-
-        self._initialized = True
+        self.close()
+        self._prior_level = root.level
+        if options.get("replace_handlers", False):
+            # Explicitly requested legacy takeover. Do not close another library's
+            # handlers: the application's owner may still have references.
+            for handler in root.handlers[:]:
+                root.removeHandler(handler)
+        root.setLevel(numeric)
+        self._owned_level = numeric
+        for handler in new:
+            root.addHandler(handler)
+        self._handlers = new
         return self.get_logger("logcraft")
 
 
-# Global backend instance
 _stdlib_backend: StdlibBackend | None = None
 
 
 def get_stdlib_backend() -> StdlibBackend:
-    """Get the global StdlibBackend instance.
-
-    Returns:
-        The global StdlibBackend instance.
-    """
     global _stdlib_backend
     if _stdlib_backend is None:
         _stdlib_backend = StdlibBackend()

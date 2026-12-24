@@ -1,4 +1,4 @@
-.PHONY: help install test build clean publish publish-test lint
+.PHONY: help install test build clean publish publish-test lint format
 
 POETRY ?= poetry
 
@@ -8,9 +8,10 @@ help:
 	@echo "  make test          - Run test suite"
 	@echo "  make build         - Build wheel and sdist"
 	@echo "  make clean         - Remove build and cache artifacts"
-	@echo "  make lint          - Run linting and format code (ruff)"
+	@echo "  make lint          - Check lint and formatting (ruff)"
+	@echo "  make format        - Apply formatting and safe lint fixes"
 	@echo "  make publish-test  - Publish to TestPyPI"
-	@echo "  make publish       - Publish to PyPI"
+	@echo "  make publish       - Show production release instructions"
 
 install:
 	$(POETRY) install
@@ -27,13 +28,17 @@ clean:
 	find . -type d -name "*.egg-info" -exec rm -rf {} + 2>/dev/null || true
 
 lint:
-	$(POETRY) run ruff check --fix --unsafe-fixes logcraft tests
-	$(POETRY) run ruff format logcraft tests
+	$(POETRY) run ruff check logcraft tests benchmarks examples
+	$(POETRY) run ruff format --check logcraft tests benchmarks examples
 
-publish-test:
+format:
+	$(POETRY) run ruff check --fix logcraft tests benchmarks examples
+	$(POETRY) run ruff format logcraft tests benchmarks examples
+
+publish-test: test lint
 	$(POETRY) build
 	$(POETRY) publish --repository testpypi
 
 publish:
-	$(POETRY) build
-	$(POETRY) publish
+	@echo "Production publishing uses an explicit matching version tag; see RELEASE.md."
+	@exit 1

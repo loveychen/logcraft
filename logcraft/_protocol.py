@@ -91,6 +91,10 @@ class LoggerBackend(Protocol):
         """
         ...
 
+    def close(self) -> None:
+        """Remove resources owned by this backend."""
+        ...
+
     def setup(
         self,
         level: str = "INFO",

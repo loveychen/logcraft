@@ -1,442 +1,234 @@
-# logcraft
+# logcraft-aop
 
-[中文文档](README_zh.md)
+[中文文档](https://github.com/loveychen/logcraft/blob/main/README_zh.md) · [Migration guide](https://github.com/loveychen/logcraft/blob/main/docs/migration.md) · [Changelog](https://github.com/loveychen/logcraft/blob/main/CHANGELOG.md)
 
-A lightweight AOP-style logging toolkit for Python with **framework-agnostic design**.
+Lightweight AOP-style logging for Python 3.10+. Standard-library logging is the
+default; Loguru is optional. Decorators and context managers emit structured
+completion or error events without managing business retries.
 
-It helps remove manual `logger.info(...)` boilerplate by injecting structured logs through decorators and context managers.
-
-**Key Features:**
-- 🎯 **Framework-agnostic**: Works with Python's standard `logging` module by default, with optional `loguru` support
-- 🔍 **Conditional logging**: Filter decorator support for fine-grained logging control
-- 📝 **Fully documented**: Comprehensive docstrings on all public APIs
-- 🛠️ **Code quality**: Built-in linting, formatting, and testing tools
+> **Contract:** a decorated invocation executes once. Logging and filter failures
+> do not replace its return value or ordinary business exception. A failing filter
+> falls back to logging; process-control exceptions are not swallowed.
 
 ## Install
 
 ```bash
 pip install logcraft-aop
-```
-
-**Optional backends:**
-
-```bash
-# For loguru backend (optional)
-pip install logcraft-aop[loguru]
+# Optional alternative backend
+pip install 'logcraft-aop[loguru]'
 ```
 
 ## Quick start
 
 ```python
-from logcraft import get_logger, log_calls, log_class, no_log, log_context, setup_logging
+from logcraft import get_logger, log_calls, log_class, log_context, no_log, setup_logging
 
-# Initialize with stdlib backend (default)
 setup_logging(level="INFO", enable_file=False)
 logger = get_logger(__name__)
 
-
-@log_calls
+@log_calls(include_duration=True)
 def add(a: int, b: int) -> int:
     return a + b
 
+@log_calls(filter=lambda amount: amount > 100, include_result=False)
+def process(amount: int = 0) -> int:
+    return amount
 
-# Conditional logging with filter
-@log_calls(filter=lambda x, y: x > 0)
-def conditional_add(x: int, y: int) -> int:
-    return x + y  # Only logs when x > 0
-
-
-@log_class(default=True, exclude=["helper"])
-class Service:
-    def run(self, x: int) -> int:
-        return x * 2
-
-    @no_log
-    def helper(self) -> str:
-        return "skip"
-
+print(add(2, 3))
+process()       # returns 0, no log
+process(150)   # returns 150, logs completion
 
 with log_context("batch.process", size=10) as ctx:
-    ctx.bind(done=10)
+    ctx.bind(processed=10)
+
+logger.bind(request_id="r-1").info("ready", count=3)
 ```
 
-## Backend Selection
+Each successful invocation emits a single `<event>.done`; an ordinary exception
+emits `<event>.error` and is re-raised as the original object. For example:
 
-Logcraft supports multiple logging backends. **Python's standard `logging` module is used by default**, making it framework-agnostic.
+```text
+add.done | a=2 b=3 duration_ms=0.012 result=5
+```
 
-### Using stdlib backend (default)
+The default text rendering differs slightly between stdlib and Loguru.
+Stdlib handlers can also consume structured fields directly from the LogRecord:
+`record.logcraft_event` and `record.logcraft_fields`.
+
+## Public API
+
+### `log_calls`
+
+Use as `@log_calls` or `@log_calls(...)` on regular and async functions.
+The original call signature is available through `inspect.signature`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `message` | qualified function name | Event prefix |
+| `level` | `"info"` | Completion level: debug, info, warning, error |
+| `filter` | none | Callable receiving selected bound arguments; true logs, false skips |
+| `include_args` | true | Capture named input arguments, excluding self/cls |
+| `include_result` | true | Capture the successful return value |
+| `include_error` | true | Capture the original exception; false emits only error_type |
+| `redact_fields` | empty | Replace named top-level captured arguments with [REDACTED] |
+| `include_duration` | false | Add body duration in milliseconds, excluding log emission |
+
+Reserved fields (`event_name`, `result`, `error`, `error_type`, `duration_ms`)
+stay available for metadata. A captured argument with one of those names is
+renamed with an `arg_` prefix, repeated as needed to avoid collisions.
+
+Filters support defaults, positional-only and keyword-only parameters, `*args`
+and `**kwargs`, plus the virtual `func_name` argument. They receive the original
+values (not redacted copies). If argument binding or a filter fails, the call
+is still made exactly once; a filter exception does not cause a retry.
 
 ```python
-from logcraft import setup_logging
+@log_calls(filter=lambda amount, /: amount > 0)
+def charge(amount=0):
+    return amount
 
-# Default is stdlib backend
-setup_logging(level="INFO", log_dir="logs")
+@log_calls(filter=lambda func_name, **kw: "payment" in func_name)
+def payment(order_id, **kwargs):
+    return order_id
 ```
 
-### Using loguru backend
+### Sensitive data
+
+Do not capture data just because it is available. Redaction is **shallow**:
+named arguments (including named entries passed through variadic keyword
+arguments) are masked in log fields, not in the function or filter. It does not
+recursively inspect arbitrary objects, return values, or exception messages.
 
 ```python
-from logcraft import setup_logging
+@log_calls(include_args=False, include_result=False, include_error=False, include_duration=True)
+def handle_request(payload):
+    return payload
 
-# Specify loguru backend in setup_logging
-setup_logging(backend="loguru", level="INFO", log_dir="logs")
+@log_calls(redact_fields=["token"], include_result=False, include_error=False)
+def fetch(token, resource):
+    return resource
 ```
 
-## API Reference
+For a metrics-only context, use `log_context("request", include_error=False,
+request_id="r-1")` and bind only explicitly chosen fields. Application-created
+sinks, log collectors and explicit exception logging have their own privacy
+policies. No automatic deep redaction or durable delivery guarantee is provided.
 
-### `setup_logging()`
+### `log_class` and `no_log`
 
-Initialize the logging system. Call once at program startup.
+`@log_class` applies the same options to a class's own instance, static and
+class methods. Its default `include_result=False` keeps method logs smaller.
+`default=False` limits wrapping to `include`; exclusions win. Private methods
+are skipped unless explicitly included or `skip_private=False`; special
+methods are not wrapped. Existing log_calls/no_log markers are respected.
 
 ```python
-from logcraft import setup_logging
-
-setup_logging(
-    level="INFO",        # or set via LOG_LEVEL env var
-    log_dir="logs",      # or set via LOGCRAFT_LOG_DIR env var
-    backend="stdlib",    # "stdlib" (default) or "loguru"
-    **options            # Backend-specific options
-)
-```
-
-If `level` is omitted, it falls back to the `LOG_LEVEL` environment variable, then `"INFO"`. If `log_dir` is omitted, it falls back to `LOGCRAFT_LOG_DIR`, then `"logs"`.
-
-**Backend-specific options:**
-
-For `stdlib` backend:
-- `format`: Custom log format string
-- `datefmt`: Date format string
-- `enable_console`: Enable console output (default: `True`)
-- `enable_file`: Enable file output (default: `True`)
-
-For `loguru` backend:
-- `enable_console`: Enable console output (default: `True`)
-- `enable_file`: Enable file output (default: `True`)
-- `rotation`: Log rotation setting (default: `"1 day"`)
-- `retention`: Number of rotated files to keep (default: `3`)
-
-The log format is structured and includes timestamp, level, PID, thread ID, module, and line number:
-
-```
-2026-05-15 10:30:00.123 || INFO || 12345 || 67890 || myapp:42 || add.done || a=1, b=2, result=3
-```
-
-### `get_logger(name)`
-
-Return a `LoggerProtocol` instance bound to the given module name.
-
-```python
-logger = get_logger(__name__)
-logger.info("user.login", user_id=42)
-```
-
-### `LoggerProtocol`
-
-The protocol that all logger backends implement. This replaces the previous `Logger` class.
-
-| Method | Description |
-|--------|-------------|
-| `debug(event, **fields)` | Emit at DEBUG level |
-| `info(event, **fields)` | Emit at INFO level |
-| `warning(event, **fields)` | Emit at WARNING level |
-| `error(event, **fields)` | Emit at ERROR level |
-| `exception(event, **fields)` | Emit at ERROR level with traceback attached |
-| `bind(**ctx)` | Return a new Logger with persistent context fields |
-| `context(event, **fields)` | Return a `LogContext` manager (see below) |
-
-`bind()` is useful for attaching correlation fields that propagate across calls:
-
-```python
-req_log = logger.bind(request_id="abc-123")
-req_log.info("handler.start")
-req_log.info("handler.end", status=200)
-# both lines include request_id=abc-123
-```
-
-### `@log_calls`
-
-Decorator that automatically logs function entry (`.done`) and exceptions (`.error`).
-
-```python
-@log_calls
-def add(a: int, b: int) -> int:
-    return a + b
-```
-
-Calling `add(1, 2)` emits:
-
-```
-add.done || a=1, b=2, result=3
-```
-
-If the function raises, it emits `.error` and re-raises the exception:
-
-```python
-@log_calls
-def fail():
-    raise ValueError("bad")
-```
-
-Calling `fail()` emits:
-
-```
-fail.error || error=ValueError: bad
-```
-
-**Parameters:**
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `include_result` | `True` | Attach the return value as `result=` in the `.done` log |
-| `message` | `None` | Custom event name prefix (default is `fn.__qualname__`) |
-| `level` | `"info"` | Log level for `.done` events (`.error` always uses `error`) |
-| `filter` | `None` | Callable that receives function args and returns `bool` to decide whether to log |
-
-**Conditional logging with filter:**
-
-The `filter` parameter intelligently passes only the parameters it accepts. If filter has `**kwargs`, all parameters are passed. Otherwise, only explicitly named parameters are passed. Special parameter `func_name` is available if filter has it.
-
-**1. Filter accepts specific parameters only:**
-```python
-# Only uses x parameter - y is ignored
-@log_calls(filter=lambda x: x > 0)
-def process(x: int, y: int) -> int:
-    return x + y
-
-# Only uses user_id - action is ignored
-@log_calls(filter=lambda user_id: user_id.startswith("admin_"))
-def admin_action(user_id: str, action: str) -> None:
-    pass
-```
-
-**2. Filter accepts func_name for name-based filtering:**
-```python
-# Only uses func_name - all other params ignored
-@log_calls(filter=lambda func_name: "important" in func_name)
-def important_operation(data: dict) -> None:
-    pass
-
-# Combines func_name with other params
-@log_calls(filter=lambda user_id, func_name: "payment" in func_name and user_id.startswith("admin_"))
-def process_payment(user_id: str, amount: float) -> str:
-    return "tx_123"
-```
-
-**3. Filter accepts **kwargs (receives everything):**
-```python
-@log_calls(filter=lambda **kwargs: kwargs.get("amount", 0) > 1000)
-def process_payment(user_id: str, amount: float) -> str:
-    return "tx_123"
-```
-
-**Custom event name:**
-
-```python
-@log_calls(message="payment.charge", include_result=False)
-def charge(user_id: str, amount: float) -> str:
-    return "tx_123"
-```
-
-Emits `payment.charge.done || user_id=alice, amount=9.99` (no `result=`).
-
-**Async support:** `@log_calls` detects coroutines automatically and wraps them with `async def`.
-
-```python
-@log_calls
-async def fetch(url: str) -> str:
-    ...
-```
-
-### `@log_class`
-
-Class decorator that applies `@log_calls` to selected methods. It also injects a `self._log` attribute (a `Logger` instance) if the class doesn't already define one.
-
-```python
-@log_class(default=True, exclude=["helper"])
+@log_class(default=False, include=["run", "build"], include_duration=True)
 class Service:
-    def run(self, x: int) -> int:
+    def run(self, x):
         return x * 2
 
-    def helper(self) -> str:
-        return "skip"
-```
-
-`run` gets logged as `Service.run.done`, while `helper` is excluded.
-
-**Parameters:**
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `default` | `True` | If `True`, log all methods (minus `exclude`). If `False`, only log methods in `include`. |
-| `include` | `None` | List of method names to log (used when `default=False`) |
-| `exclude` | `None` | List of method names to skip (used when `default=True`) |
-| `skip_private` | `True` | Automatically skip methods starting with `_` (dunder methods are always skipped) |
-| `include_result` | `False` | Whether to include return values in `.done` logs |
-| `level` | `"info"` | Log level for `.done` events |
-| `filter` | `None` | Callable that receives method args and returns `bool` to decide whether to log |
-
-**Conditional logging with filter:**
-
-The `filter` parameter intelligently passes only the parameters it accepts. If filter has `**kwargs`, all parameters are passed. Otherwise, only explicitly named parameters are passed. Special parameter `func_name` is available if filter has it.
-
-```python
-# Only log methods with "process" in the name
-@log_class(filter=lambda func_name: "process" in func_name)
-class Processor:
-    def process(self, value: int) -> int:
-        return value * 2
-
-    def validate(self, value: int) -> bool:
-        return value > 0  # Not logged (no "process" in name)
-
-# Filter by value only - self and func_name ignored
-@log_class(filter=lambda value: value > 100)
-class Processor2:
-    def process(self, value: int) -> int:
-        return value * 2
-```
-
-**Opt-in mode** (`default=False`):
-
-```python
-@log_class(default=False, include=["run"])
-class Service:
-    def run(self, x: int) -> int:
-        return x * 2
-
-    def helper(self) -> str:
-        return "skip"
-```
-
-Only `run` is logged.
-
-**Custom logger on the instance:**
-
-If `__init__` sets `self._log`, `@log_class` preserves it and uses it for all wrapped methods:
-
-```python
-@log_class(default=True, include=["run"])
-class Manual:
-    def __init__(self):
-        self._log = get_logger("manual").bind(tag="x")
-
-    def run(self) -> str:
-        return "ok"
-```
-
-Emits `Manual.run.done || tag=x`.
-
-### `@no_log`
-
-Mark a method to be skipped by `@log_class`, even if it would otherwise be included.
-
-```python
-@log_class(default=True)
-class Worker:
-    def run(self): ...       # logged
-    def process(self): ...   # logged
+    @classmethod
+    def build(cls):
+        return cls()
 
     @no_log
-    def internal(self): ...  # skipped
+    def helper(self):
+        return "skip"
 ```
 
-### `log_context()`
+An existing receiver's `_log` is honored. Classes with a local constructor
+receive a default logger when possible; free-function arguments are never
+mutated to install a logger.
 
-Context manager for block-level logging. Emits `.done` on normal exit, `.error` on exception.
+### `log_context` and bound loggers
 
 ```python
-with log_context("batch.process", size=100) as ctx:
-    ctx.bind(processed=42)
+logger = get_logger("worker").bind(job_id="j-1")
+with logger.context("load", include_error=False, size=10) as ctx:
+    ctx.bind(done=10)
+
+# async with log_context("load", include_error=False):
+#     await work()
 ```
 
-Normal exit emits:
+`log_context(event, logger=None, level="info", include_error=True, **fields)`
+supports sync and async contexts. `bind(**fields)` adds fields to the context;
+later fields win. Direct logger methods are `debug`, `info`, `warning`,
+`error`, `exception`, `bind`, and `context` (built-in adapters).
+Direct logger methods behave like normal logging calls; the best-effort
+exception policy applies to instrumentation wrappers/contexts.
 
-```
-batch.process.done || size=100, processed=42
-```
-
-If an exception occurs:
+### Backend configuration
 
 ```python
-with log_context("batch.process", size=100):
-    raise RuntimeError("disk full")
-```
-
-Emits:
-
-```
-batch.process.error || size=100, error=RuntimeError: disk full
-```
-
-**Parameters:**
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `event` | required | Event name prefix |
-| `logger` | `None` | Custom `Logger` instance (default: uses the global logcraft logger) |
-| `level` | `"info"` | Log level for `.done` events |
-| `**fields` | — | Static fields included in both `.done` and `.error` |
-
-**`ctx.bind(**fields)`** adds fields that accumulate during the block and are emitted at exit.
-
-**Async support:** `log_context` works with `async with`:
-
-```python
-async with logger.context("api.call", endpoint="/users") as ctx:
-    ctx.bind(status=200)
-```
-
-### `LogContext`
-
-The object returned by `log_context()` and `logger.context()`. You typically don't construct it directly.
-
-| Method | Description |
-|--------|-------------|
-| `bind(**fields)` | Accumulate fields to include in the final log |
-| `__enter__` / `__exit__` | Synchronous context manager protocol |
-| `__aenter__` / `__aexit__` | Async context manager protocol |
-
-## Configuration
-
-```python
-from logcraft import setup_logging
-
 setup_logging(
-    level="INFO",
-    log_dir="logs",
-    when="D",
-    interval=1,
-    backup_count=3,
-    enable_file=True,
+    name="myapp", level="INFO", log_dir="logs", backend="stdlib",
+    enable_console=True, enable_file=True,
 )
+# Optional:
+# setup_logging(backend="loguru", level="INFO", rotation="1 day", retention=3)
 ```
 
-### Environment variables
+Environment defaults: `LOG_LEVEL` (INFO), `LOGCRAFT_LOG_DIR` (logs). Explicit
+options take precedence. `get_logger()` does not configure root logging or
+create files. Call `setup_logging()` at the application entry point if you
+want logcraft-managed sinks. Repeated configuration removes and closes its own
+handlers/sinks; switching backends also closes the previous managed output.
+Stdlib setup adjusts the root level intentionally and preserves other handlers
+by default; use `replace_handlers=True` only to explicitly take over root
+handlers. Loguru always preserves other sinks; remove its pre-existing default
+sink yourself when you want only logcraft output. Existing bound loggers remain
+attached to their original backend. Invalid backend names and levels raise.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `LOG_LEVEL` | `"INFO"` | Default log level when `level` param is not passed |
-| `LOGCRAFT_LOG_DIR` | `"logs"` | Default log directory when `log_dir` param is not passed |
+| Backend | Extra options |
+|---|---|
+| stdlib | `format`, `datefmt`, `replace_handlers` |
+| Loguru | `rotation`, `retention`; owned sinks use diagnose/backtrace disabled |
+| Both | `enable_console`, `enable_file` |
 
-## Development shortcuts
+### Scope and limitations
+
+- Regular functions, coroutine functions and ordinary class descriptors are
+  supported. Generators/async generators are not instrumented through their
+  iterations; use a context inside the generator.
+- Cancellation and process-control exceptions (such as KeyboardInterrupt)
+  propagate. Logging is best effort and does not promise delivery.
+- Explicit setup should take place before worker threads start. Backend
+  configuration is serialized, but in-flight logging is not a transactional sink swap.
+- Neither decorator nor logger installs a retry mechanism.
+
+## Related projects
+
+See [implementation comparison and positioning](https://github.com/loveychen/logcraft/blob/main/docs/comparison.md) for
+direct alternatives (logwrap, logdecorator, Autologging) and complementary
+logging layers (structlog, Loguru, Eliot).
+
+Runnable examples:
 
 ```bash
-make help
-make install
-make test
-make build
-make clean
-make lint           # run ruff linting and formatting
-make publish-test   # publish to TestPyPI
-make publish        # publish to PyPI
+python -m examples.quickstart
+python -m examples.structured
 ```
 
-## How it works
+The second demonstrates a custom stdlib handler that emits only selected fields. See [the local benchmark](https://github.com/loveychen/logcraft/blob/main/docs/benchmark.md) for a reproducible microbenchmark and its limitations.
 
-- Decorators capture function parameters via `inspect.signature(...)`
-- `self` / `cls` parameters are automatically stripped from logged fields
-- Success path emits `<event>.done`
-- Error path emits `<event>.error` and re-raises exception
-- `@log_class` only wraps methods defined in `cls.__dict__` (not inherited ones) to avoid side effects
-- `@log_class` injects `self._log` on first call if the instance doesn't already have one
-- `@no_log` sets `fn._no_log = True` which `@log_class` checks before wrapping
+## Development
+
+```bash
+python -m pip install -e '.[loguru]' pytest pytest-asyncio ruff build twine
+python -m pytest -q
+ruff check logcraft tests benchmarks examples
+ruff format --check logcraft tests benchmarks examples
+python -m build
+twine check dist/*
+```
+
+CI runs the supported Python versions both with and without Loguru. Publishing
+is intentionally tag-triggered; see [RELEASE.md](https://github.com/loveychen/logcraft/blob/main/RELEASE.md). The proposed
+changes are not a published package until a maintainer chooses a new version
+and tags a tested commit.
+
+## License
+
+[MIT](https://github.com/loveychen/logcraft/blob/main/LICENSE).
