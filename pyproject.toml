@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "logcraft-aop"
-version = "2026.05.18"
+version = "2026.12.25"
 description = "Framework-agnostic AOP-style logging decorators with optional loguru support"
 authors = [
     "Lovey Chen <loveychen@github.com>",

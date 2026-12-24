@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2026.12.25
 
 - Fixed sync and async retry-on-filtered-error and reserved-field collisions.
 - Separated call inspection and emission policy; inspect signatures once and
